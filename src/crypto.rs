@@ -63,9 +63,8 @@ mod tests {
 
     #[test]
     fn test_sha256_hash() {
-        let mut file = File::open("IMG_9211.jpg").unwrap();
+        let mut file = File::open("img/IMG_9211.jpg").unwrap();
         let hash = get_sha256_file(&mut file).unwrap();
-        // Note: This hash value needs to be updated based on actual SHA-256 of the file
         assert_eq!(hash.len(), 64); // SHA-256 produces 64 hex characters
     }
 }

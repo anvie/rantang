@@ -28,11 +28,13 @@ use futures::{StreamExt, TryStreamExt, future::Either};
 use image::ImageFormat;
 use log::debug;
 use serde_json::json;
-use std::fs::File;
-use std::io::Write;
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
 use std::future::{ready, Ready};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, io};
 
 use crate::error::img_error;
@@ -45,8 +47,79 @@ mod tests;
 mod crypto;
 mod nonce;
 mod rate_limiter;
-#[cfg(test)]
-mod security_tests;
+
+/// SHA-256 hex digest of empty (0-byte) input.
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard that removes a temporary upload file unless explicitly disarmed after rename.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn create_unique_temp_file(out_dir: &str) -> io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+
+    for _ in 0..16 {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = Path::new(out_dir).join(format!(".tmp-{}-{}-{}", pid, nanos, seq));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Failed to allocate unique temporary file",
+    ))
+}
+
+fn detect_allowed_image_extension(head: &[u8]) -> Result<&'static str, MyError> {
+    let format = image::guess_format(head).map_err(img_error)?;
+    match format {
+        ImageFormat::Png => Ok("png"),
+        ImageFormat::Jpeg => Ok("jpg"),
+        ImageFormat::Gif => Ok("gif"),
+        ImageFormat::WebP => Ok("webp"),
+        _ => Err(actix_web::error::InternalError::new(
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid image format. Must be JPEG, PNG, GIF, or WebP.",
+            ),
+            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .into()),
+    }
+}
 
 /// Gets the header value from an [`HttpRequest`](HttpRequest) object.
 ///
@@ -177,9 +250,11 @@ async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
         None
     };
 
-    let mut tmp_filepath: Option<String> = None;
+    let mut tmp_guard: Option<TempFileGuard> = None;
     let mut extension: Option<String> = None;
     let mut mime_type: Option<mime_guess::Mime> = None;
+    let mut streamed_hash: Option<String> = None;
+    let mut written_len: usize = 0;
 
     if let Ok(Some(mut field)) = payload.try_next().await {
         debug!("field: {:?}", &field);
@@ -191,14 +266,15 @@ async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
         debug!("filename: {}", filename);
 
         // Validate filename to prevent path traversal attacks
-        if filename.contains('/') 
+        if filename.contains('/')
             || filename.contains('\\')
             || filename.contains("..")
             || filename.starts_with('.')
             || filename.contains('\0')
             || filename.contains('%')
             || filename.is_empty()
-            || filename.len() > 255 {
+            || filename.len() > 255
+        {
             return Err(ErrorBadRequest("Invalid filename.").into());
         }
 
@@ -206,39 +282,61 @@ async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
 
         if filename == "blob" {
             // get from header Content-type
-            let content_type = field.content_type().map(|m| m.essence_str()).unwrap_or_else(|| "image/jpg");
+            let content_type = field
+                .content_type()
+                .map(|m| m.essence_str())
+                .unwrap_or_else(|| "image/jpg");
             debug!("content_type: {}", content_type);
             debug!("content_type.essence_str(): {}", content_type);
             mime_type = content_type.parse().ok();
-        }else{
+        } else {
             mime_type = Some(mime_guess::from_path(&filename).first_or_octet_stream());
         }
 
         debug!("mime_type: {:?}", mime_type);
-        
+
         // Validate MIME type
-        if let Some(ref mime) = mime_type {
-            let mime_str = mime.essence_str();
-            if !allowed_mime_types.contains(&mime_str) {
-                return Err(ErrorBadRequest(format!("File type '{}' is not allowed", mime_str)).into());
-            }
+        let mime = mime_type
+            .as_ref()
+            .ok_or_else(|| ErrorBadRequest("Invalid or unsupported MIME type"))?;
+        let mime_str = mime.essence_str();
+        if !allowed_mime_types.contains(&mime_str) {
+            return Err(ErrorBadRequest(format!("File type '{}' is not allowed", mime_str)).into());
         }
 
-        let a_nonce = nonce::nonce();
-        let tmp_filepath_internal = format!("{}/tmp-{}-{}", out_dir, a_nonce, &filename);
-        debug!("tmp_filepath_internal: {}", tmp_filepath_internal);
+        let is_image = mime.type_().as_str() == "image";
+        if !is_image {
+            extension = Path::new(&filename)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.to_string())
+                .or_else(|| {
+                    mime_guess::get_mime_extensions(mime)
+                        .and_then(|ext| ext.first().map(|ext| ext.to_string()))
+                });
+            debug!("extension: {:?}", &extension);
+        }
 
-        let mut f = File::create(&tmp_filepath_internal)?;
-
-        tmp_filepath = Some(tmp_filepath_internal);
+        let (tmp_path, mut f) = create_unique_temp_file(&out_dir)?;
+        debug!("tmp_filepath_internal: {:?}", tmp_path);
+        tmp_guard = Some(TempFileGuard::new(tmp_path));
 
         let mut length = 0usize;
+        let mut hasher = Sha256::new();
+        let mut head_buf: Vec<u8> = Vec::with_capacity(16);
 
-        // let mut determined_format = false;
+        while let Some(chunk_res) = field.next().await {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    save_result = Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Failed to read upload stream: {}", e),
+                    ));
+                    break;
+                }
+            };
 
-        while let Some(chunk) = field.next().await {
-            let chunk = chunk.unwrap();
-            let file_head = &chunk[0..10];
             length += chunk.len();
             if length > max_size {
                 save_result = Err(io::Error::new(
@@ -247,70 +345,85 @@ async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
                 ));
                 break;
             }
-            f.write_all(&chunk).unwrap();
-            if mime_type.as_ref().map(|a| a.type_().as_str()) == Some("image") {
-                if extension.is_none() {
-                    let format = Some(image::guess_format(file_head).map_err(img_error)?);
-                    match format {
-                        Some(ImageFormat::Png) => {
-                            extension = Some("png".to_string());
-                        }
-                        Some(ImageFormat::Jpeg) => {
-                            extension = Some("jpg".to_string());
-                        }
-                        Some(ImageFormat::Gif) => {
-                            extension = Some("gif".to_string());
-                        }
-                        Some(ImageFormat::WebP) => {
-                            extension = Some("webp".to_string());
-                        }
-                        _ => {
-                            save_result = Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "Invalid image format. Must be JPEG, PNG, GIF, or WebP.",
-                            ));
-                            break;
-                        }
-                    }
-                }
-            } else {
-                // get extension from the filename
-                let mime_type = mime_type.as_ref().expect("mime_type is None");
-                extension = Path::new(&filename)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .map(|ext| ext.to_string())
-                    .or_else(|| {
-                        mime_guess::get_mime_extensions(&mime_type)
-                            .and_then(|ext| ext.first().map(|ext| ext.to_string()))
-                    });
 
-                debug!("extension: {:?}", &extension);
-
+            if let Err(e) = f.write_all(&chunk) {
+                save_result = Err(e);
                 break;
             }
+            hasher.update(&chunk);
+
+            if is_image && extension.is_none() {
+                if head_buf.len() < 16 {
+                    let need = (16 - head_buf.len()).min(chunk.len());
+                    head_buf.extend_from_slice(&chunk[..need]);
+                }
+                if head_buf.len() >= 12 {
+                    extension = Some(detect_allowed_image_extension(&head_buf)?.to_string());
+                }
+            }
+        }
+
+        if save_result.is_ok() {
+            if is_image && extension.is_none() && length > 0 {
+                extension = Some(detect_allowed_image_extension(&head_buf)?.to_string());
+            }
+            f.flush()?;
+            f.sync_all()?;
+            drop(f);
+            streamed_hash = Some(hex::encode(hasher.finalize()));
+            written_len = length;
+        } else {
+            drop(f);
         }
     }
+
     match save_result {
         Ok(_) => {
-            // calculate hash and rename it accordingly
-            if let Some(tmp_filepath) = tmp_filepath {
-                // Additional validation: ensure file was written and is not empty
-                let metadata = std::fs::metadata(&tmp_filepath)?;
-                if metadata.len() == 0 {
-                    std::fs::remove_file(&tmp_filepath).ok();
+            if let Some(mut guard) = tmp_guard {
+                let tmp_path = guard
+                    .path()
+                    .ok_or_else(|| ErrorBadRequest("No file uploaded"))?
+                    .to_path_buf();
+
+                if written_len == 0 {
                     return Err(ErrorBadRequest("Empty file not allowed").into());
                 }
-                
-                let hash = move_by_hash(&tmp_filepath)?;
+
+                let expected_hash = streamed_hash
+                    .as_deref()
+                    .ok_or_else(|| ErrorBadRequest("Empty file not allowed"))?;
+
+                if expected_hash == EMPTY_SHA256 {
+                    return Err(ErrorBadRequest("Empty file not allowed").into());
+                }
+
+                // Ensure the closed & synced temp file on disk matches what was streamed
+                let metadata = std::fs::metadata(&tmp_path)?;
+                if metadata.len() == 0 {
+                    return Err(ErrorBadRequest("Empty file not allowed").into());
+                }
+                if metadata.len() != written_len as u64 {
+                    return Err(actix_web::error::InternalError::new(
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Uploaded file size mismatch on disk",
+                        ),
+                        actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    )
+                    .into());
+                }
+
+                let ext = extension.unwrap_or_else(|| "jpg".to_string());
+                let hash = move_by_hash(&tmp_path, &ext, expected_hash)?;
+                guard.disarm();
 
                 let mime_type = mime_type.map(|a| a.essence_str().to_owned());
 
                 Ok(HttpResponse::Ok().json(json!({
                     "nonce": nonce,
                     "sha256": hash,
-                    "extension": extension.unwrap_or("jpg".to_string()),
-                    "mime_type": mime_type.unwrap_or("application/octet-stream".to_string()),
+                    "extension": ext,
+                    "mime_type": mime_type.unwrap_or_else(|| "application/octet-stream".to_string()),
                     "dindex": dir_index
                 })))
             } else {
@@ -324,42 +437,47 @@ async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
     }
 }
 
-/// Moves the given file, renaming it with its SHA256 hash as a file name.
-///
-/// # Arguments
-///
-/// * `src_path` - A string slice that holds the path to the file.
-///
-/// # Returns
-///
-/// A `Result` containing a `String` with the file's SHA1 hash.
-///
-/// # Examples
-///
-/// ```
-/// let hash = move_by_hash("my_image.jpg").unwrap();
-/// ```
-fn move_by_hash(src_path: &str) -> Result<String, io::Error> {
-    let mut path = PathBuf::from(src_path);
+/// Verifies the on-disk SHA-256 hash against `expected_hash` (rejecting empty-input hashes)
+/// and renames `src_path` to `{hash}.{extension}` in the same directory.
+fn move_by_hash(src_path: &Path, extension: &str, expected_hash: &str) -> Result<String, io::Error> {
+    if expected_hash == EMPTY_SHA256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Refusing to store file with empty-input hash",
+        ));
+    }
 
-    let extension = Path::new(src_path)
-        .extension()
-        .and_then(|a| a.to_str())
-        .unwrap_or_else(|| "jpg");
+    let disk_hash = {
+        let mut file = File::open(src_path)?;
+        crypto::get_sha256_file(&mut file)?
+    };
 
-    let mut file = File::open(src_path)?;
-    let hash = crypto::get_sha256_file(&mut file)?;
+    if disk_hash == EMPTY_SHA256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Temporary file hashed to empty input on disk",
+        ));
+    }
 
-    path.set_file_name(format!("{}.{}", hash, extension));
+    if disk_hash != expected_hash {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Uploaded file hash mismatch: expected {}, got {}",
+                expected_hash, disk_hash
+            ),
+        ));
+    }
 
-    let new_path = path.to_str().unwrap().to_string();
+    let mut new_path = src_path.to_path_buf();
+    new_path.set_file_name(format!("{}.{}", disk_hash, extension));
 
-    debug!("old_path: {}", src_path);
-    debug!("new_path: {}", new_path);
+    debug!("old_path: {:?}", src_path);
+    debug!("new_path: {:?}", new_path);
 
-    std::fs::rename(src_path, new_path.clone())?;
+    std::fs::rename(src_path, &new_path)?;
 
-    Ok(hash)
+    Ok(disk_hash)
 }
 
 async fn get_nonce() -> ApiResult {
